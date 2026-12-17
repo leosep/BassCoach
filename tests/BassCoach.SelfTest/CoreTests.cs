@@ -111,6 +111,48 @@ public static class CoreTests
             for (int i = 0; i < audio.Length; i += 441) tracker.Process(audio.AsSpan(i, Math.Min(441, audio.Length - i)));
             T.True(midis.SequenceEqual(new[] { 28, 33, 28 }), "notes: " + string.Join(" ", detail));
         });
+        T.Run("hears evenly played notes wherever the attack falls", () =>
+        {
+            foreach (var (strings, lowest) in new[] { (4, 28), (5, 23) })
+            {
+                const int sr = 44100;
+                var rng = new Random(3);
+                var notes = new List<(double Start, int Midi, double Length)>();
+                for (double at = 0.5; notes.Count < 40;)
+                {
+                    double gap = 0.5 + rng.NextDouble() * 0.4;
+                    notes.Add((at, rng.Next(lowest, 50), gap));
+                    at += gap;
+                }
+                var tracker = new NoteTracker(sr, BassTuning.ForStringCount(strings).MinDetectFrequency);
+                var heard = new List<NoteEvent>();
+                tracker.NoteDetected += heard.Add;
+                tracker.Process(SynthBass.Mix(sr, notes[^1].Start + 1, notes));
+                T.True(heard.Select(e => e.Midi).SequenceEqual(notes.Select(n => n.Midi)), $"{strings} strings: heard {heard.Count} of {notes.Count}");
+            }
+        });
+        T.Run("high-rate interfaces give the same notes and times", () =>
+        {
+            foreach (int sr in new[] { 88200, 96000, 192000 })
+            {
+                var audio = SynthBass.Mix(sr, 2.2, new (double, int, double)[] { (0.5, 23, 0.45), (1.0, 33, 0.45), (1.5, 43, 0.45) });
+                var tracker = new NoteTracker(sr, 29.1);
+                var heard = new List<NoteEvent>();
+                tracker.NoteDetected += heard.Add;
+                tracker.Process(audio);
+                T.True(heard.Select(e => e.Midi).SequenceEqual(new[] { 23, 33, 43 }), $"{sr} Hz notes: " + string.Join(" ", heard.Select(e => e.Midi)));
+                T.Near(1.0, heard[1].OnsetSeconds, 0.030, $"{sr} Hz onset");
+            }
+        });
+        T.Run("recovers after invalid samples", () =>
+        {
+            var tracker = new NoteTracker(48000, 36);
+            int count = 0;
+            tracker.NoteDetected += _ => count++;
+            tracker.Process(new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, 1e30f });
+            tracker.Process(SynthBass.Mix(48000, 3, new (double, int, double)[] { (2.0, 33, 0.8) }));
+            T.True(count >= 1 && double.IsFinite(tracker.CurrentLevel), $"events {count}, level {tracker.CurrentLevel}");
+        });
         T.Run("ignores noise below the gate", () =>
         {
             var rng = new Random(1);
@@ -300,6 +342,51 @@ public static class CoreTests
                 File.WriteAllText(store.Path, "{ not json");
                 T.Equal(90.0, store.Load().LatencyMs, "corrupt file gives defaults");
                 T.True(new AppSettings { Sensitivity = 1 }.Gate < new AppSettings { Sensitivity = 0 }.Gate, "higher sensitivity, lower gate");
+            }
+            finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        });
+        T.Run("damaged progress is recovered from the backup and never overwritten", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "bc-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var store = new JsonFileStore<PracticeStats>(Path.Combine(dir, "stats.json"));
+                var stats = new PracticeStats();
+                stats.Sessions.Add(new SessionRecord { Title = "one" });
+                store.Save(stats);
+                stats.Sessions.Add(new SessionRecord { Title = "two" });
+                store.Save(stats);
+                foreach (string damage in new[] { "", "null", "{ \"Sessions\": [", "\0\0\0\0" })
+                {
+                    File.WriteAllText(store.Path, damage);
+                    var loaded = store.Load();
+                    T.True(store.LoadedFromBackup && store.LoadError is not null, "reported");
+                    T.True(loaded.Sessions.Count >= 1, "sessions recovered");
+                    store.Save(loaded);
+                    T.Equal(loaded.Sessions.Count, store.Load().Sessions.Count, "saved again");
+                    T.True(store.LoadError is null, "healthy again");
+                }
+                T.Equal(4, Directory.GetFiles(dir, "*.unreadable-*").Length, "damaged files kept");
+            }
+            finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        });
+        T.Run("valid JSON with impossible values is repaired", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "bc-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                var stats = new JsonFileStore<PracticeStats>(Path.Combine(dir, "stats.json"));
+                File.WriteAllText(stats.Path, "{\"Sessions\":[null,{\"Title\":null,\"Stars\":-4},{\"Stars\":99,\"Accuracy\":7}],\"Lessons\":{\"l01\":null,\"l02\":{\"BestStars\":50}}}");
+                var loaded = stats.Load();
+                T.Equal("0 3", string.Join(" ", loaded.Sessions.Select(s => s.Stars)), "stars in range");
+                T.True(loaded.Sessions[0].Title == "" && loaded.Lessons.Count == 1 && loaded.Lessons["l02"].BestStars == 3, "nulls removed");
+                File.WriteAllText(stats.Path, "{\"Sessions\":null,\"Lessons\":null}");
+                T.Equal(0, stats.Load().Sessions.Count, "null lists");
+                var settings = new JsonFileStore<AppSettings>(Path.Combine(dir, "settings.json"));
+                File.WriteAllText(settings.Path, "{\"StringCount\":-1,\"LatencyMs\":99999,\"BackingVolume\":50}");
+                var s = settings.Load();
+                T.True(s.StringCount == 4 && s.LatencyMs == 400 && s.BackingVolume == 1, "settings in range");
             }
             finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
         });

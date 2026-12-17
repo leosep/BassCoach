@@ -11,6 +11,12 @@ public interface ISampleSource
 
 public sealed record AudioDevice(string Id, string Name);
 
+/// <summary>An audio problem whose message can be shown to the player as it is.</summary>
+public sealed class AudioDeviceException : Exception
+{
+    public AudioDeviceException(string message, Exception? inner = null) : base(message, inner) { }
+}
+
 public interface IAudioInput : IDisposable
 {
     /// <summary>Sample rate of the mono samples delivered by <see cref="SamplesAvailable"/>.</summary>
@@ -18,6 +24,9 @@ public interface IAudioInput : IDisposable
 
     /// <summary>Raised on an audio thread with mono float samples (buffer, count).</summary>
     event Action<float[], int>? SamplesAvailable;
+
+    /// <summary>Raised on any thread when the device stops working while in use (for example, it was unplugged).</summary>
+    event Action<Exception>? Failed;
 
     void Start();
 
@@ -27,6 +36,9 @@ public interface IAudioInput : IDisposable
 public interface IAudioOutput : IDisposable
 {
     int SampleRate { get; }
+
+    /// <summary>Raised on any thread when the device stops working while in use (for example, it was unplugged).</summary>
+    event Action<Exception>? Failed;
 
     void Play(ISampleSource source);
 

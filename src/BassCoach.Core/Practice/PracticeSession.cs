@@ -40,6 +40,9 @@ public sealed class PracticeSession
 
     public ISampleSource Backing => _synth;
 
+    /// <summary>Grows while the input device delivers audio. Used to notice a device that went quiet without an error.</summary>
+    public long InputSamples => _tracker.TotalSamples;
+
     public void FeedInput(ReadOnlySpan<float> mono) => _tracker.Process(mono);
 
     private void OnNote(NoteEvent note)

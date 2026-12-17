@@ -14,6 +14,8 @@ public sealed class NoteTracker
     private const int ChunkSize = 256;
     private const int PitchHop = 1024;
     private const int RingSize = 16384;
+    private const int BaseSampleRate = 44100;
+    private const int OnsetLookbackChunks = 6;
     private const double MinNoteGapSeconds = 0.09;
     private const double CollectStartSeconds = 0.080;
     private const double CollectEndSeconds = 0.170;
@@ -26,7 +28,9 @@ public sealed class NoteTracker
         public readonly List<double> MidiEstimates = new();
     }
 
+    private readonly object _pitchGate = new();
     private readonly int _sampleRate;
+    private readonly int _decimation;
     private readonly PitchDetector _detector;
     private readonly float[] _ring = new float[RingSize];
     private readonly float[] _scratch;
@@ -34,7 +38,11 @@ public sealed class NoteTracker
     private int _chunkFill;
     private double _envelope;
     private double _slowEnvelope;
-    private double _previousSlow;
+    private readonly double[] _slowHistory = new double[OnsetLookbackChunks];
+    private int _slowIndex;
+    private double _decimationSum;
+    private int _decimationFill;
+    private PitchEstimate _lastPitch;
     private readonly double _release;
     private readonly double _slowRelease;
     private long _lastOnsetSample = long.MinValue / 2;
@@ -42,6 +50,10 @@ public sealed class NoteTracker
 
     public NoteTracker(int sampleRate, double minFrequencyHz = 36, double gate = 0.01)
     {
+        // Bass needs nothing above a few kHz. High-rate interfaces (88.2 to 192 kHz) are averaged down to
+        // 44.1/48 kHz: the pitch search is far too slow at 192 kHz, and its window too short for low notes.
+        _decimation = Math.Max(1, sampleRate / BaseSampleRate);
+        sampleRate /= _decimation;
         _sampleRate = sampleRate;
         _release = Math.Exp(-1.0 / (sampleRate * 0.03));
         _slowRelease = Math.Exp(-1.0 / (sampleRate * 0.25)); // long memory: ignores beating between two ringing strings
@@ -55,18 +67,35 @@ public sealed class NoteTracker
 
     public double CurrentLevel { get; private set; }
 
-    public PitchEstimate LastPitch { get; private set; }
+    /// <summary>Written by the audio thread and read by the UI; the lock keeps both fields consistent.</summary>
+    public PitchEstimate LastPitch
+    {
+        get { lock (_pitchGate) return _lastPitch; }
+        private set { lock (_pitchGate) _lastPitch = value; }
+    }
 
-    public long TotalSamples => _total;
+    /// <summary>Samples analysed so far. It stops growing when the input device goes silent on us.</summary>
+    public long TotalSamples => Volatile.Read(ref _total);
 
     public event Action<NoteEvent>? NoteDetected;
 
     public void Process(ReadOnlySpan<float> samples)
     {
-        foreach (float sample in samples)
+        foreach (float raw in samples)
         {
+            // A faulty driver can deliver NaN or infinity, which would stay in the envelopes forever.
+            float sample = float.IsFinite(raw) ? Math.Clamp(raw, -4f, 4f) : 0f;
+            if (_decimation > 1)
+            {
+                _decimationSum += sample;
+                if (++_decimationFill < _decimation) continue;
+                sample = (float)(_decimationSum / _decimation);
+                _decimationSum = 0;
+                _decimationFill = 0;
+            }
+
             _ring[(int)(_total & (RingSize - 1))] = sample;
-            _total++;
+            Volatile.Write(ref _total, _total + 1);
             float magnitude = Math.Abs(sample);
             _envelope = magnitude > _envelope ? magnitude : _envelope * _release;
             _slowEnvelope = magnitude > _slowEnvelope ? magnitude : _slowEnvelope * _slowRelease;
@@ -82,7 +111,9 @@ public sealed class NoteTracker
         CurrentLevel = rms;
 
         long chunkStart = _total - ChunkSize;
-        bool rising = rms > Gate && rms > _previousSlow * 1.4 + Gate * 0.5;
+        // Compare with the lowest level of the last 35 ms: the attack of a low note is spread over several chunks.
+        double recentLow = _slowHistory.Min();
+        bool rising = rms > Gate && rms > recentLow * 1.4 + Gate * 0.5;
         bool spaced = chunkStart - _lastOnsetSample > MinNoteGapSeconds * _sampleRate;
 
         if (rising && spaced)
@@ -96,7 +127,8 @@ public sealed class NoteTracker
             pending.Peak = Math.Max(pending.Peak, rms);
         }
 
-        _previousSlow = _slowEnvelope;
+        _slowHistory[_slowIndex] = _slowEnvelope;
+        _slowIndex = (_slowIndex + 1) % OnsetLookbackChunks;
     }
 
     private void RunPitch()

@@ -12,8 +12,15 @@ internal sealed class FakeInput : IAudioInput
     public bool Started { get; private set; }
     public bool Disposed { get; private set; }
     public event Action<float[], int>? SamplesAvailable;
+    public event Action<Exception>? Failed;
+    public bool FailStart { get; init; }
+    public void Break(string message) => Failed?.Invoke(new AudioDeviceException(message));
     public void Emit(float[] buffer, int count) => SamplesAvailable?.Invoke(buffer, count);
-    public void Start() => Started = true;
+    public void Start()
+    {
+        if (FailStart) throw new AudioDeviceException("The input device was disconnected.");
+        Started = true;
+    }
     public void Stop() { }
     public void Dispose() => Disposed = true;
 }
@@ -22,6 +29,8 @@ internal sealed class FakeOutput : IAudioOutput
 {
     public int SampleRate => 48000;
     public ISampleSource? Source { get; private set; }
+    public event Action<Exception>? Failed;
+    public void Break(string message) => Failed?.Invoke(new AudioDeviceException(message));
     public bool Disposed { get; private set; }
     public void Play(ISampleSource source) => Source = source;
     public void Stop() { }
@@ -33,13 +42,14 @@ internal sealed class FakeAudio : IAudioService
     public FakeInput? LastInput { get; private set; }
     public FakeOutput? LastOutput { get; private set; }
     public bool FailInput { get; set; }
+    public bool FailStart { get; set; }
     public IReadOnlyList<AudioDevice> GetInputDevices() => new[] { new AudioDevice("in1", "Bass interface") };
     public IReadOnlyList<AudioDevice> GetOutputDevices() => new[] { new AudioDevice("out1", "Headphones") };
 
     public IAudioInput OpenInput(string? deviceId)
     {
         if (FailInput) throw new InvalidOperationException("No input device is available.");
-        return LastInput = new FakeInput(48000);
+        return LastInput = new FakeInput(48000) { FailStart = FailStart };
     }
 
     public IAudioOutput OpenOutput(string? deviceId) => LastOutput = new FakeOutput();
@@ -190,6 +200,85 @@ public static class ViewModelTests
             }
             finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
         });
+        void WithApp(Action<MainViewModel, AppServices, FakeAudio, string> test)
+        {
+            var (app, audio, dir) = NewApp();
+            try { test(new MainViewModel(app), app, audio, dir); }
+            finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        }
+
+        T.Run("unplugging a device mid-session stops cleanly, explains why, and Start works again", () => WithApp((vm, app, audio, _) =>
+        {
+            foreach (bool breakInput in new[] { true, false })
+            {
+                vm.Practice.StartCommand.Execute(null);
+                vm.Tick();
+                T.Equal(PracticeState.Running, vm.Practice.State, "running");
+                if (breakInput) audio.LastInput!.Break("unplugged"); else audio.LastOutput!.Break("unplugged");
+                vm.Tick();
+                T.Equal(PracticeState.Setup, vm.Practice.State, "back on setup");
+                T.True(vm.Practice.ErrorMessage.Contains("unplugged"), "reason: " + vm.Practice.ErrorMessage);
+                T.True(audio.LastInput!.Disposed && audio.LastOutput!.Disposed, "devices released");
+            }
+            T.Equal(0, app.Stats.Stats.Sessions.Count, "aborted runs are not recorded");
+            vm.Practice.StartCommand.Execute(null);
+            T.True(vm.Practice.IsRunning && !vm.Practice.HasError, "a new run starts clean");
+        }));
+        T.Run("a device that goes quiet without an error is noticed", () => WithApp((vm, _, audio, _) =>
+        {
+            foreach (bool inputAlive in new[] { true, false })
+            {
+                vm.Practice.StartCommand.Execute(null);
+                var block = new float[480];
+                for (int i = 0; i < 60; i++) vm.Tick();
+                T.True(vm.Practice.IsRunning, "a slow start is tolerated");
+                for (int i = 0; i < 200 && vm.Practice.IsRunning; i++)
+                {
+                    if (inputAlive) audio.LastInput!.Emit(block, 480); else audio.LastOutput!.Source!.Read(block);
+                    vm.Tick();
+                }
+                T.True(vm.Practice.ErrorMessage.Contains(inputAlive ? "output device" : "input device"), "names the dead device: " + vm.Practice.ErrorMessage);
+            }
+        }));
+        T.Run("the input check survives a device that fails to start or is unplugged", () => WithApp((vm, _, audio, _) =>
+        {
+            audio.FailStart = true;
+            vm.Settings.ToggleMonitorCommand.Execute(null);
+            T.True(!vm.Settings.IsMonitoring && audio.LastInput!.Disposed, "device released after a failed start");
+            audio.FailStart = false;
+            vm.Settings.ToggleMonitorCommand.Execute(null);
+            audio.LastInput!.Break("unplugged");
+            vm.Tick();
+            T.True(!vm.Settings.IsMonitoring && vm.Settings.Message.Contains("unplugged"), "stopped: " + vm.Settings.Message);
+        }));
+        T.Run("a result that cannot be saved is still shown", () => WithApp((vm, app, audio, dir) =>
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "stats.json.tmp")); // makes every write fail
+            vm.Practice.LoadLesson(Curriculum.All[0]);
+            vm.Practice.Loops = 1;
+            vm.Practice.StartCommand.Execute(null);
+            PlayThrough(vm, audio, bar => (bar % 2 == 0 ? 28 : 33, 20));
+            T.Equal(PracticeState.Finished, vm.Practice.State, "results page");
+            T.True(vm.Practice.ErrorMessage.Contains("could not be saved"), "warned: " + vm.Practice.ErrorMessage);
+            T.Equal(1, app.Stats.Stats.Sessions.Count, "kept in memory");
+        }));
+        T.Run("retrying with a missing device leaves the results page and shows the error", () => WithApp((vm, _, audio, _) =>
+        {
+            vm.Practice.Loops = 1;
+            vm.Practice.StartCommand.Execute(null);
+            PlayThrough(vm, audio, _ => (28, 0));
+            audio.FailInput = true;
+            vm.Practice.RetryCommand.Execute(null);
+            T.True(vm.Practice.IsSetup && vm.Practice.HasError, "setup with error");
+        }));
+        T.Run("an unplugged saved device is kept when other settings are saved", () => WithApp((vm, app, _, _) =>
+        {
+            app.Settings.InputDeviceId = "gone";
+            vm.Navigate(Page.Settings);
+            T.True(vm.Settings.SelectedInput.Name.Contains("not connected"), "shown as disconnected");
+            vm.Settings.SaveCommand.Execute(null);
+            T.Equal("gone", app.Settings.InputDeviceId, "not forgotten");
+        }));
         T.Run("feedback text is clear for hits, misses and wrong notes", () =>
         {
             var chord = new BassCoach.Core.Theory.Chord(4, BassCoach.Core.Theory.ChordQuality.Major);

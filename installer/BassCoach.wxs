@@ -3,9 +3,9 @@
   Bass Coach MSI installer (WiX v4+ / v7).
 
   Build:
-    wix build installer\BassCoach.wxs -d AppVersion=1.0.2 -d PublishDir=<absolute path to publish>
+    wix build installer\BassCoach.wxs -d AppVersion=1.1.0 -d PublishDir=<absolute path to publish>
               -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
-              -o dist\Install-BassCoach-1.0.2-x64.msi
+              -o dist\Install-BassCoach-1.1.0-x64.msi
 
   Installer behaviour:
   * Per-user by default (no administrator rights), per-machine with ALLUSERS=1.

@@ -22,10 +22,34 @@ public sealed class LessonRecord
     public int BestStars { get; set; }
 }
 
-public sealed class PracticeStats
+public sealed class PracticeStats : INormalizable
 {
     public List<SessionRecord> Sessions { get; set; } = new();
     public Dictionary<string, LessonRecord> Lessons { get; set; } = new();
+
+    public void Normalize()
+    {
+        // The serializer can put nulls here even though the types say otherwise.
+        Sessions = (Sessions ?? new()).Where(s => s is not null).ToList();
+        Lessons = (Lessons ?? new()).Where(l => l.Value is not null).ToDictionary(l => l.Key, l => l.Value);
+        foreach (var session in Sessions)
+        {
+            session.Title ??= "";
+            session.Accuracy = Finite(session.Accuracy, 1);
+            session.AverageTimingMs = Finite(session.AverageTimingMs, double.MaxValue);
+            session.BiasMs = double.IsFinite(session.BiasMs) ? session.BiasMs : 0;
+            session.Notes = Math.Clamp(session.Notes, 0, 1_000_000);
+            session.Stars = Math.Clamp(session.Stars, 0, 3);
+        }
+        foreach (var lesson in Lessons.Values)
+        {
+            lesson.Attempts = Math.Max(0, lesson.Attempts);
+            lesson.BestAccuracy = Finite(lesson.BestAccuracy, 1);
+            lesson.BestStars = Math.Clamp(lesson.BestStars, 0, 3);
+        }
+    }
+
+    private static double Finite(double value, double max) => double.IsFinite(value) ? Math.Clamp(value, 0, max) : 0;
 }
 
 /// <summary>Business rules around saved practice results.</summary>

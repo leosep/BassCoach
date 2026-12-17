@@ -34,6 +34,8 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
     private PracticePlan? _plan;
     private IAudioInput? _input;
     private IAudioOutput? _output;
+    private AudioWatch _inputWatch = NewInputWatch();
+    private AudioWatch _outputWatch = NewOutputWatch();
     private Lesson? _lesson;
     private SessionSummary? _lastSummary;
     private NoteResult? _shownResult;
@@ -221,6 +223,10 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
     }
 
     // ---- session control ----
+    internal static AudioWatch NewInputWatch() => new("The input device stopped sending sound.");
+
+    private static AudioWatch NewOutputWatch() => new("The output device stopped playing.");
+
     private void Start()
     {
         StopAudio();
@@ -230,6 +236,10 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
             _plan = BuildPlan();
             _input = _app.Audio.OpenInput(_app.Settings.InputDeviceId);
             _output = _app.Audio.OpenOutput(_app.Settings.OutputDeviceId);
+            var inputWatch = _inputWatch = NewInputWatch();
+            var outputWatch = _outputWatch = NewOutputWatch();
+            _input.Failed += inputWatch.ReportFailure;
+            _output.Failed += outputWatch.ReportFailure;
             var session = new PracticeSession(_plan, _app.Settings, _input.SampleRate, _output.SampleRate);
             _session = session;
             _input.SamplesAvailable += (buffer, count) => session.FeedInput(buffer.AsSpan(0, count));
@@ -238,8 +248,10 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _app.Log(ex);
             StopAudio();
             ErrorMessage = $"Could not start audio: {ex.Message} Check your devices in Settings.";
+            State = PracticeState.Setup; // "Try again" starts from the results page
             return;
         }
 
@@ -260,10 +272,17 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
         if (_state != PracticeState.Setup) State = PracticeState.Setup;
     }
 
+    /// <summary>Ends a run that cannot go on and explains why on the setup screen. Nothing is recorded.</summary>
+    internal void Abort(string message)
+    {
+        Stop();
+        ErrorMessage = message;
+    }
+
     private void StopAudio()
     {
-        _input?.Dispose();
-        _output?.Dispose();
+        _app.Release(_input);
+        _app.Release(_output);
         _input = null;
         _output = null;
         _session = null;
@@ -274,6 +293,13 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
     {
         if (_state != PracticeState.Running || _session is null || _plan is null) return;
         var snapshot = _session.GetSnapshot();
+        if (snapshot.Phase != SessionPhase.Finished && (_inputWatch.Check(_session.InputSamples) ?? _outputWatch.Check(snapshot.Beat)) is { } failure)
+        {
+            _app.Log(failure);
+            Abort($"Practice stopped: {failure.Message} Check the connection and your devices in Settings, then press Start.");
+            return;
+        }
+
         bool flats = snapshot.UsesFlats;
 
         string symbol = snapshot.CurrentChord.Symbol(flats);
@@ -332,15 +358,9 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
         StopAudio();
         _lastSummary = summary;
 
-        try
-        {
-            _app.Stats.Record(plan, summary, _app.Clock());
-            _app.SaveStats();
-        }
-        catch (IOException ex)
-        {
-            ErrorMessage = $"Your result could not be saved: {ex.Message}";
-        }
+        _app.Stats.Record(plan, summary, _app.Clock());
+        if (_app.TrySave(_app.SaveStats) is { } problem)
+            ErrorMessage = $"Your result could not be saved: {problem} It will be saved with your next session if you keep the app open.";
 
         ResultTitle = summary.Passed ? "Lesson passed!" : (summary.NotesPlayed == 0 ? "No notes heard" : "Keep practicing");
         StarsText = FeedbackFormatter.Stars(summary.Stars);
@@ -368,8 +388,7 @@ public sealed class PracticeViewModel : ViewModelBase, IDisposable
     {
         if (_lastSummary is null) return;
         _app.Settings.LatencyMs = Math.Clamp(_app.Settings.LatencyMs + _lastSummary.BiasMs, 0, 400);
-        try { _app.SaveSettings(); }
-        catch (IOException ex) { ErrorMessage = $"Could not save settings: {ex.Message}"; return; }
+        if (_app.TrySave(_app.SaveSettings) is { } problem) ErrorMessage = $"Could not save settings: {problem}";
         ResultDetails += $"  Latency compensation is now {_app.Settings.LatencyMs:0} ms.";
         _lastSummary = null;
         ((RelayCommand)CalibrateCommand).RaiseCanExecuteChanged();

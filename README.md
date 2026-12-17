@@ -35,7 +35,9 @@ It is a practice tool, not a replacement for a human teacher: it can judge notes
 - The 5-string low B (31 Hz) is identified correctly but is not tuner-grade accurate. The needle is a guide, not a tuner.
 - Timing depends on your audio device. Latency compensation is a single number; a good interface with a small buffer gives the most reliable results.
 
-Your data lives in `%APPDATA%\BassCoach` (settings and progress). Errors are logged to `%LOCALAPPDATA%\BassCoach\logs`.
+Your data lives in `%APPDATA%\BassCoach` (settings and progress). The previous version of each file is kept as `.bak`; a damaged file is set aside as `.unreadable-<date>` and the backup is used, so progress is never overwritten by accident. Errors are logged to `%LOCALAPPDATA%\BassCoach\logs` (about 1 MB, then rotated).
+
+**If a device is unplugged while you play**, the run stops, nothing is recorded, and the message says which device failed. Reconnect it (or pick another one in Settings) and press Start. Only one copy of Bass Coach runs at a time; opening it again brings the window to the front.
 
 ## For developers
 
@@ -44,7 +46,7 @@ src/BassCoach.Core          music theory, pitch detection (YIN), note tracking, 
                             evaluation, lessons, storage - no UI, no OS dependencies
 src/BassCoach.Presentation  view models (MVVM) - no WPF dependency, fully testable
 src/BassCoach.Desktop       WPF views (XAML), NAudio/WASAPI bridge, fretboard control
-tests/BassCoach.SelfTest    dependency-free test runner (31 tests, uses synthetic bass audio)
+tests/BassCoach.SelfTest    dependency-free test runner (42 tests, uses synthetic bass audio)
 installer/BassCoach.wxs     WiX MSI installer (per-user, x64, Start Menu + optional desktop shortcut)
 installer/License.rtf       EULA shown by the installer
 releases/                   built MSI installers, one folder entry per version (committed by hand)
@@ -68,8 +70,8 @@ The installer requires Windows 10/11. Note that Windows Installer reports `Versi
 Design notes: the only code that touches hardware is `src/BassCoach.Desktop/Audio`. Everything else talks to `IAudioService`, so the whole practice flow is tested with a fake audio device that plays a simulated bassist.
 
 ### Status (read before shipping)
-- **Verified by the automated tests:** theory, chord/scale logic, pitch detection on synthetic bass notes from 31 to 392 Hz at 44.1 and 48 kHz, note and onset tracking, backing-band timing, evaluation and scoring, lessons and unlocking, settings and progress storage, and every view-model flow (start, play, finish, save, unlock, errors, navigation).
-- **Built and tested on Windows:** `dotnet build BassCoach.sln -c Release` succeeds with no warnings or errors, all 31 self-tests pass, and the self-contained win-x64 publish builds. The WPF layer compiles; XAML and bindings are only checked by the compiler, so a visual pass on real hardware is still worthwhile.
+- **Verified by the automated tests:** theory, chord/scale logic, pitch detection on synthetic bass notes from 31 to 392 Hz at 44.1 and 48 kHz, note and onset tracking, backing-band timing, evaluation and scoring, lessons and unlocking, settings and progress storage, and every view-model flow (start, play, finish, save, unlock, navigation), plus failures: unplugged and silent devices, damaged or unwritable files, invalid samples and 88.2-192 kHz interfaces.
+- **Built and tested on Windows:** `dotnet build BassCoach.sln -c Release` succeeds with no warnings or errors, all 42 self-tests pass, and the self-contained win-x64 publish builds. The WPF layer compiles; XAML and bindings are only checked by the compiler, so a visual pass on real hardware is still worthwhile.
 - **Installer verified:** the WiX MSI builds, `wix msi validate` reports no errors or warnings, and install/uninstall was tested on Windows 10 22H2 (254 files, Start Menu shortcut, optional desktop shortcut, Add/Remove Programs entry, clean removal). The wizard was driven end to end to check the desktop-shortcut feature and the "Open Bass Coach now" box. The installer requires Windows 10/11 and x64; the OS check uses the registry because MSI reports `VersionNT = 603` on Windows 10/11.
 - **Needs a real bass:** real-world latency and calibration, microphone input, onset detection with real plucked/slapped notes and ringing strings, and the feel of the lesson difficulty.
 - **Not included:** code signing (Windows SmartScreen will warn on first run), automatic updates, macOS/Linux support.

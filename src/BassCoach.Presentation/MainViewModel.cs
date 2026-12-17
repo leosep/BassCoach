@@ -7,6 +7,7 @@ public enum Page { Lessons, Practice, Progress, Settings }
 
 public sealed class MainViewModel : ViewModelBase, IDisposable
 {
+    private readonly AppServices _app;
     private ViewModelBase _current;
     private Page _page = Page.Lessons;
 
@@ -17,6 +18,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         Progress = new ProgressViewModel(app);
         Settings = new SettingsViewModel(app);
         _current = Lessons;
+        _app = app;
 
         Practice.SessionCompleted += () => { Lessons.Refresh(); Progress.Refresh(); };
         Practice.NextLessonRequested += StartLesson;
@@ -66,8 +68,20 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
     /// <summary>Forwarded from the view's UI timer (about 30 Hz).</summary>
     public void Tick()
     {
-        Practice.Tick();
-        Settings.Tick();
+        try { Practice.Tick(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Without this the same error would come back 30 times per second.
+            _app.Log(ex);
+            Practice.Abort("Practice stopped because of an unexpected error. Press Start to try again.");
+        }
+
+        try { Settings.Tick(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _app.Log(ex);
+            Settings.StopMonitor();
+        }
     }
 
     public void Dispose()

@@ -11,6 +11,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private static readonly AudioDevice DefaultDevice = new("", "System default");
     private readonly AppServices _app;
     private IAudioInput? _monitorInput;
+    private AudioWatch _monitorWatch = PracticeViewModel.NewInputWatch();
     private NoteTracker? _monitorTracker;
     private AudioDevice _input = DefaultDevice;
     private AudioDevice _output = DefaultDevice;
@@ -59,8 +60,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         var s = _app.Settings;
         Fill(InputDevices, SafeList(_app.Audio.GetInputDevices));
         Fill(OutputDevices, SafeList(_app.Audio.GetOutputDevices));
-        SelectedInput = InputDevices.FirstOrDefault(d => d.Id == (s.InputDeviceId ?? "")) ?? DefaultDevice;
-        SelectedOutput = OutputDevices.FirstOrDefault(d => d.Id == (s.OutputDeviceId ?? "")) ?? DefaultDevice;
+        SelectedInput = FindSaved(InputDevices, s.InputDeviceId);
+        SelectedOutput = FindSaved(OutputDevices, s.OutputDeviceId);
         StringCount = s.StringCount >= 5 ? 5 : 4;
         LatencyMs = s.LatencyMs;
         Sensitivity = s.Sensitivity;
@@ -68,11 +69,20 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         BassGuide = s.BassGuide;
     }
 
+    /// <summary>Keeps an unplugged device in the list, so saving another setting does not silently forget it.</summary>
+    private static AudioDevice FindSaved(ObservableCollection<AudioDevice> devices, string? id)
+    {
+        var device = devices.FirstOrDefault(d => d.Id == (id ?? ""));
+        if (device is null) devices.Add(device = new AudioDevice(id!, "Saved device (not connected)"));
+        return device;
+    }
+
     private IReadOnlyList<AudioDevice> SafeList(Func<IReadOnlyList<AudioDevice>> source)
     {
         try { return source(); }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _app.Log(ex);
             Message = $"Could not list audio devices: {ex.Message}";
             return Array.Empty<AudioDevice>();
         }
@@ -103,12 +113,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         s.Sensitivity = edited.Sensitivity;
         s.BackingVolume = edited.BackingVolume;
         s.BassGuide = edited.BassGuide;
-        try
-        {
-            _app.SaveSettings();
-            Message = "Settings saved.";
-        }
-        catch (IOException ex) { Message = $"Could not save settings: {ex.Message}"; }
+        Message = _app.TrySave(_app.SaveSettings) is { } problem ? $"Could not save settings: {problem}" : "Settings saved.";
     }
 
     private void ToggleMonitor()
@@ -116,17 +121,20 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         if (IsMonitoring) { StopMonitor(); return; }
         try
         {
-            var input = _app.Audio.OpenInput(_input.Id.Length == 0 ? null : _input.Id);
+            // Keep the field set from the start: if a later step throws, StopMonitor must still release the device.
+            var input = _monitorInput = _app.Audio.OpenInput(_input.Id.Length == 0 ? null : _input.Id);
+            var watch = _monitorWatch = PracticeViewModel.NewInputWatch();
+            input.Failed += watch.ReportFailure;
             var tuning = BassTuning.ForStringCount(_strings);
             var tracker = new NoteTracker(input.SampleRate, tuning.MinDetectFrequency, Current().Gate);
             input.SamplesAvailable += (buffer, count) => tracker.Process(buffer.AsSpan(0, count));
             input.Start();
-            _monitorInput = input;
             _monitorTracker = tracker;
             Message = "Play a note on your bass.";
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            _app.Log(ex);
             StopMonitor();
             Message = $"Could not open the input: {ex.Message}";
         }
@@ -136,7 +144,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     public void StopMonitor()
     {
-        _monitorInput?.Dispose();
+        _app.Release(_monitorInput);
         _monitorInput = null;
         _monitorTracker = null;
         Level = 0;
@@ -150,6 +158,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     public void Tick()
     {
         if (_monitorTracker is null) return;
+        if (_monitorWatch.Check(_monitorTracker.TotalSamples) is { } failure)
+        {
+            _app.Log(failure);
+            StopMonitor();
+            Message = $"Input check stopped: {failure.Message}";
+            return;
+        }
+
         Level = Math.Clamp(_monitorTracker.CurrentLevel * 2, 0, 1);
         var pitch = _monitorTracker.LastPitch;
         if (pitch.IsVoiced && pitch.Confidence >= 0.6)
