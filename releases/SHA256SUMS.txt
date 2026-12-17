@@ -1,1 +1,2 @@
 775686007aa5daf1d22ed25a0832a3852a77be43f83fe269bb1f5e6bc734a8c8  Install-BassCoach-1.0.2-x64.msi
+fde56f3c1cb62af1430038e5de14e719c888d007cc87ee04daa28fd9871a3762  Install-BassCoach-1.1.0-x64.msi
